@@ -1,0 +1,179 @@
+---
+title: "R Script of CTA Assessment"
+author: "Ruixi Guo"
+date: "`r Sys.Date()`"
+output: word_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r, message=F}
+library(tidyverse) # loads dplyr, ggplot2, and others
+library(tidytext) 
+library(quanteda) # includes functions to implement Lexicoder
+library(textdata)
+library(readxl)
+```
+
+Read the data set
+```{r, warning=FALSE}
+data <- read_excel("/Users/guoruixi/Documents/cta_uk_data.xlsx")
+data$date = as.Date(data$date) 
+data$year <- format(data$date, "%Y") #create the variable of the year of each speech
+
+#take a sample of the data set
+set.seed(123) 
+sample_data <- data %>%
+  sample_n(10000)
+```
+
+Prepare the variables for analysis
+```{r}
+sample_data <- sample_data %>%
+  mutate(id = row_number()) # create a unique ID for each speech
+speeches <- sample_data %>% # keep only relevant variables
+  select(id, first_name, last_name, text, female,
+         party, age, year, date, period, words) %>%
+  rename(gender = female)
+
+# convert gender from numeric (0/1) to a labeled factor variable
+speeches$gender <- factor(speeches$gender, levels = c(0, 1), labels = c("Male", "Female")) 
+
+table(speeches$gender) #get the quantity of each gender
+```
+
+Clean and tokenize the speech data
+```{r}
+tidy_speeches <- speeches %>%
+  mutate(desc = tolower(text)) %>%  # convert the text to lowercase      
+  unnest_tokens(word, desc) %>%  # tokenize the text         
+  filter(str_detect(word, "[a-z]"))  # remove numbers and punctuation  
+tidy_speeches <- tidy_speeches %>%
+  filter(!word %in% stop_words$word)  # remove common stop words
+```
+
+Load the sentiment lexicon and match the speeches with it
+```{r, warning=FALSE}
+#using the NRC sentiment lexicon
+nrc <- get_sentiments("nrc")
+
+emotion_words <- tidy_speeches %>%
+  inner_join(nrc, by = "word") %>%  # match words in speeches with NRC emotion labels
+  filter(!sentiment %in% c("positive", "negative")) # remove general sentiment categories to focus on specific types of emotions 
+```
+
+Validate the dictionary method
+```{r}
+top_words_by_emotion <- emotion_words %>%
+  count(sentiment, word, sort = TRUE) %>%   # count the word frequency of each emotion
+  group_by(sentiment) %>%
+  slice_max(n, n = 10) %>%                  # choose the top 10 words of each emotion
+  ungroup()
+
+top_words_by_emotion
+```
+
+Calculate the proportion of emotion by gender
+```{r}
+# count total number of words used by each gender
+gender_total_words <- tidy_speeches %>%
+  count(gender, name = "total_word_count")
+# count number of words associated with each emotion category by gender
+gender_emotion_counts <- emotion_words %>%
+  count(gender, sentiment, name = "emotion_word_count")
+# merge emotion counts with total word counts
+gender_emotion_proportion <- gender_emotion_counts %>%
+  left_join(gender_total_words, by = "gender") %>%
+  mutate(
+    proportion = emotion_word_count / total_word_count,
+    proportion_pct = proportion * 100
+   )  # calculate proportion of emotion words relative to total words
+```
+
+Chart of the outcome
+```{r}
+# reshapes the data into a wide format for easier comparison between genders
+gender_emotion_wide <- gender_emotion_proportion %>%
+  select(gender, sentiment, proportion_pct) %>%
+  pivot_wider(names_from = gender, values_from = proportion_pct) %>%
+  arrange(desc(Female)) # sort emotions by descending order of female percentage for clearer comparison
+gender_emotion_wide
+write.csv(gender_emotion_wide, "emotion_table.csv", row.names = FALSE)
+```
+
+Visualization of Emotion Proportion by Gender
+```{r}
+# visualises the proportion of emotion words used by each gender
+ggplot(gender_emotion_proportion, aes(x = reorder(sentiment, -proportion_pct), y = proportion_pct, fill = gender)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Figure 1 Emotion Word Proportions by Gender",
+    x = "Emotion category",
+    y = "Proportion of total words",
+    fill = "Gender"
+  ) +
+  theme_minimal()
+ggsave("emotion_proportion.png", width = 8, height = 6, dpi = 300)
+```
+
+Calculate proportion by time and gender
+```{r}
+# calculates emotion word frequencies by year and gender
+year_gender_emotion <- emotion_words %>%
+  count(year, gender, sentiment, name = "emotion_word_count")
+# count total number of words for each year and gender
+year_gender_total <- tidy_speeches  %>%
+  count(year, gender, name = "total_word_count")
+ 
+year_emotion_summary <- year_gender_emotion %>%
+  left_join(year_gender_total, by = c("year", "gender")) %>% # merge emotion counts with total word counts
+  mutate(proportion = emotion_word_count / total_word_count,
+         proportion_pct = proportion * 100)  # calculate proportion of emotion words
+```
+
+Check the format
+```{r}
+#ensures that variables are in the correct format for plotting
+year_emotion_summary <- year_emotion_summary %>%
+  mutate(
+    year = as.numeric(year),
+    gender = as.factor(gender),
+    sentiment = as.factor(sentiment),
+    proportion_pct = as.numeric(proportion_pct)
+  )
+```
+
+Order the outcome
+```{r}
+# Order emotion categories based on female average proportion for clearer visual comparison
+emotion_order <- year_emotion_summary %>%
+  filter(gender == "Female") %>%
+  group_by(sentiment) %>%
+  summarise(mean_female = mean(proportion_pct, na.rm = TRUE)) %>%
+  arrange(desc(mean_female))
+
+year_emotion_summary <- year_emotion_summary %>%
+  mutate(sentiment = factor(sentiment, levels = emotion_order$sentiment))
+```
+
+Visualization of Time Trend
+```{r}
+# visualize the time trend
+year_emotion_summary %>%
+  ggplot(aes(x = as.numeric(year), y = proportion_pct, color = gender, group = gender)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.8) +
+  facet_wrap(~ sentiment, scales = "free_y") +
+  scale_x_continuous(breaks = seq(min(year_emotion_summary$year, na.rm = TRUE),
+                                  max(year_emotion_summary$year, na.rm = TRUE), 5)) +
+  labs(
+    title = "Figure 2 Emotion Trends over Time by Gender",
+    x = "Year",
+    y = "Percentage (%)",
+    color = "Gender"
+  ) +
+  theme_minimal()
+ggsave("emotion_trend.png", width = 8, height = 6, dpi = 300)
+```
